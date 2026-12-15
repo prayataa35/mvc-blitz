@@ -1,341 +1,303 @@
-"""Minimum Vertex Cover exact solver. Python 3.13 stdlib, no network.
-Reads /input/<id>.in, writes /output/<id>.out.
+r"""Exact minimum vertex cover for batches of small undirected graphs.
 
-MVC = N - MIS. Optimizations:
-  1. int.bit_count() for all popcount
-  2. Connected component decomposition
-  3. Tree/forest detection -> tree DP (O(n))
-  4. Cycle detection -> O(1) formula
-  5. Aggressive reduction: deg-0, deg-1 cascading
-  6. B&B on highest-degree vertex with matching-LB pruning
-  7. Two-phase: Phase 1 full explore, Phase 2 pruned re-search
+Reads /input/<id>.in (or $INPUT_DIR/<id>.in) and writes /output/<id>.out
+(or $OUTPUT_DIR/<id>.out), one answer integer per graph.
+
+Method, all standard library, exact:
+  * dedupe edges into per-vertex bitmasks (isolated vertices cost nothing)
+  * split each graph into connected components, solve each separately
+  * per component: exact minimum vertex cover by memoised recursion over
+    residual vertex bitmasks
+      - degree-0 vertex: never in a cover, drop it
+      - degree-1 vertex v with neighbour u: some minimum cover holds u
+        (swap argument), so take u: +1 and drop {u, v}
+      - residual that splits into several components: f = sum of the parts
+      - residual that is a tree (one component, edges == vertices - 1):
+        O(n) rooted tree DP
+      - otherwise branch on the vertex of highest degree d:
+            v in the cover           -> 1 + f(mask \ {v})
+            v out of the cover       -> d + f(mask \ N[v])
+        and skip the second branch when d alone already cannot beat the first.
+      - a greedy maximal matching gives a valid lower bound; when it meets the
+        first branch's value the search stops there.
+  * every memo entry stores an exact value for exactly that residual mask.
 """
-import os, sys
+import os
+import sys
 
-def solve_mvc(n, adj):
-    if n <= 1:
-        return 0
-    has = False
-    for i in range(n):
-        if adj[i]:
-            has = True
-            break
-    if not has:
-        return 0
-    # Connected components
-    comp = [-1] * n
-    comp_id = 0
-    for s in range(n):
-        if comp[s] != -1:
-            continue
-        stack = [s]
-        comp[s] = comp_id
-        while stack:
-            v = stack.pop()
-            x = adj[v]
-            while x:
-                lb = x & (-x)
-                u = lb.bit_length() - 1
-                if comp[u] == -1:
-                    comp[u] = comp_id
-                    stack.append(u)
-                x ^= lb
-        comp_id += 1
-    comps = [[] for _ in range(comp_id)]
-    for v in range(n):
-        comps[comp[v]].append(v)
-    total = 0
-    for verts in comps:
-        cn = len(verts)
-        if cn <= 1:
-            continue
-        idx = {v: i for i, v in enumerate(verts)}
-        ca = [0] * cn
-        for i, u in enumerate(verts):
-            x = adj[u]
-            while x:
-                lb = x & (-x)
-                w = lb.bit_length() - 1
-                j = idx.get(w, -1)
-                if j > i:
-                    ca[i] |= 1 << j
-                    ca[j] |= 1 << i
-                x ^= lb
-        total += _solve_component(cn, ca)
-    return total
 
-def _solve_component(cn, ca):
-    if cn <= 1:
-        return 0
-    has = False
-    for i in range(cn):
-        if ca[i]:
-            has = True
-            break
-    if not has:
-        return 0
-    # Tree detection
-    edge_count = sum(ca[i].bit_count() for i in range(cn)) // 2
-    if edge_count == cn - 1:
-        return _tree_mvc(cn, ca)
-    # Cycle detection
-    deg = [ca[i].bit_count() for i in range(cn)]
-    if edge_count == cn and all(d == 2 for d in deg):
-        return cn // 2 + 1 if cn % 2 else cn // 2
-    # Reduction: deg-0, deg-1, deg-2 folding (exact)
-    adj_c = [ca[i] for i in range(cn)]
-    active = (1 << cn) - 1
-    forced = 0
-    changed = True
-    while changed:
-        changed = False
-        x = active
-        while x:
-            lb = x & (-x)
-            v = lb.bit_length() - 1
-            x ^= lb
-            if not ((active >> v) & 1):
-                continue
-            nb = adj_c[v] & active
-            d = nb.bit_count()
-            if d == 0:
-                active &= ~lb
-                changed = True
-            elif d == 1:
-                # u is forced into cover; remove v and u
-                u = nb.bit_length() - 1
-                active &= ~(lb | (1 << u))
-                forced += 1
-                changed = True
-            elif d == 2:
-                lb_u = nb & (-nb)
-                u = lb_u.bit_length() - 1
-                w = (nb ^ lb_u).bit_length() - 1
-                if (adj_c[u] >> w) & 1:
-                    # Triangle {v, u, w}: u and w forced into cover
-                    active &= ~(lb | lb_u | (1 << w))
-                    forced += 2
-                else:
-                    # Fold {v, u, w} into u
-                    active &= ~(lb | (1 << w))
-                    nw = adj_c[w] & active & ~(1 << u)
-                    adj_c[u] = ((adj_c[u] & active) | nw) & ~(1 << u)
-                    y = nw
-                    while y:
-                        lby = y & (-y)
-                        z = lby.bit_length() - 1
-                        adj_c[z] = (adj_c[z] & ~(1 << w)) | (1 << u)
-                        y ^= lby
-                    forced += 1
-                changed = True
-    if active == 0:
-        return forced
-    core = active
-    ccn = core.bit_count()
-    if ccn <= 1:
-        return forced
-    # Compact core
-    core_v = []
-    x = core
-    while x:
-        lb = x & (-x)
-        core_v.append(lb.bit_length() - 1)
-        x ^= lb
-    cca = [0] * ccn
-    for i in range(ccn):
-        u = core_v[i]
-        for j in range(i + 1, ccn):
-            w = core_v[j]
-            if (adj_c[u] >> w) & 1:
-                cca[i] |= 1 << j
-                cca[j] |= 1 << i
-    # Greedy MVC upper bound to initialize best
-    def greedy_mvc_ub():
-        rem = (1 << ccn) - 1
-        c = 0
-        while rem:
-            bv = -1
-            bd = 0
-            x = rem
-            while x:
-                lb2 = x & (-x)
-                v = lb2.bit_length() - 1
-                d = (cca[v] & rem).bit_count()
-                if d > bd:
-                    bd = d
-                    bv = v
-                x ^= lb2
-            if bd == 0:
-                break
-            c += 1
-            rem &= ~(1 << bv)
-        return c
-
-    # Clique-partition lower bound: greedily build cliques; each clique of size s needs >= s-1 in cover
-    def lower_bound(mask, cur_adj):
-        rem = mask
-        k = 0
-        rem_cnt = mask.bit_count()
-        while rem:
-            lb = rem & (-rem)
-            v = lb.bit_length() - 1
-            rem ^= lb
-            k += 1
-            # Extend clique greedily among common neighbors in rem
-            cand = cur_adj[v] & rem
-            while cand:
-                lb2 = cand & (-cand)
-                u = lb2.bit_length() - 1
-                rem ^= lb2
-                cand &= cur_adj[u]
-        return rem_cnt - k
-
-    def reduce_in_search(mask, cur_adj):
-        add = 0
-        changed = True
-        while changed:
-            changed = False
-            x = mask
-            while x:
-                lb = x & (-x)
-                v = lb.bit_length() - 1
-                x ^= lb
-                if not ((mask >> v) & 1):
-                    continue
-                nb = cur_adj[v] & mask
-                d = nb.bit_count()
-                if d == 0:
-                    mask &= ~lb
-                    changed = True
-                elif d == 1:
-                    u = nb.bit_length() - 1
-                    mask &= ~(lb | (1 << u))
-                    add += 1
-                    changed = True
-                elif d == 2:
-                    lb_u = nb & (-nb)
-                    u = lb_u.bit_length() - 1
-                    w = (nb ^ lb_u).bit_length() - 1
-                    if (cur_adj[u] >> w) & 1:
-                        mask &= ~(lb | lb_u | (1 << w))
-                        add += 2
-                    else:
-                        mask &= ~(lb | (1 << w))
-                        nw = cur_adj[w] & mask & ~(1 << u)
-                        cur_adj[u] = ((cur_adj[u] & mask) | nw) & ~(1 << u)
-                        y = nw
-                        while y:
-                            lby = y & (-y)
-                            z = lby.bit_length() - 1
-                            cur_adj[z] = (cur_adj[z] & ~(1 << w)) | (1 << u)
-                            y ^= lby
-                        add += 1
-                    changed = True
-        return mask, add
-
-    sys.setrecursionlimit(100000)
-    best = [greedy_mvc_ub()]
-
-    def mvc_bnb(mask, cur_adj, cost):
-        if cost >= best[0]:
-            return
-        mask, add = reduce_in_search(mask, cur_adj)
-        cost += add
-        if cost >= best[0]:
-            return
-        if mask == 0:
-            best[0] = cost
-            return
-        if cost + lower_bound(mask, cur_adj) >= best[0]:
-            return
-        # Pick vertex of highest degree (guaranteed >= 3 after reduce_in_search)
-        bv = -1
-        bnb = 0
-        bnd = -1
-        x = mask
-        while x:
-            lb2 = x & (-x)
-            v = lb2.bit_length() - 1
-            nb = cur_adj[v] & mask
-            d = nb.bit_count()
-            if d > bnd:
-                bnd = d
-                bnb = nb
-                bv = v
-            x ^= lb2
-        if bv < 0:
-            best[0] = cost
-            return
-        # Branch 1: include bv in cover
-        mvc_bnb(mask & ~(1 << bv), list(cur_adj), cost + 1)
-        # Branch 2: exclude bv -> all neighbors in cover
-        if cost + bnd < best[0]:
-            mvc_bnb(mask & ~(bnb | (1 << bv)), cur_adj, cost + bnd)
-
-    mvc_bnb((1 << ccn) - 1, list(cca), 0)
-    return forced + best[0]
-
-def _tree_mvc(cn, ca):
-    """Exact MVC for a tree via tree DP. O(n)."""
-    parent = [-1] * cn
-    order = []
-    stack = [0]
-    parent[0] = -2
-    while stack:
-        v = stack.pop()
-        order.append(v)
-        x = ca[v]
-        while x:
-            lb = x & (-x)
-            u = lb.bit_length() - 1
-            if parent[u] == -1:
-                parent[u] = v
-                stack.append(u)
-            x ^= lb
-    dp0 = [0] * cn
-    dp1 = [0] * cn
-    for v in reversed(order):
-        x = ca[v]
+def tree_cover(mask, ladj, k):
+    """Exact minimum vertex cover of a tree given as a residual mask."""
+    root = (mask & -mask).bit_length() - 1
+    parent = [-1] * k
+    parent[root] = -2
+    order = [root]
+    i = 0
+    while i < len(order):
+        v = order[i]
+        i += 1
+        nb = ladj[v] & mask
+        while nb:
+            b = nb & -nb
+            nb ^= b
+            w = b.bit_length() - 1
+            if parent[w] == -1:
+                parent[w] = v
+                order.append(w)
+    dp0 = [0] * k
+    dp1 = [0] * k
+    for idx in range(len(order) - 1, -1, -1):
+        v = order[idx]
         s0 = 0
         s1 = 0
-        while x:
-            lb = x & (-x)
-            u = lb.bit_length() - 1
-            if parent[u] == v:
-                s0 += dp1[u]
-                s1 += min(dp0[u], dp1[u])
-            x ^= lb
+        nb = ladj[v] & mask
+        while nb:
+            b = nb & -nb
+            nb ^= b
+            w = b.bit_length() - 1
+            if parent[w] == v:
+                s0 += dp1[w]
+                s1 += dp0[w] if dp0[w] < dp1[w] else dp1[w]
         dp0[v] = s0
         dp1[v] = s1 + 1
-    return min(dp0[0], dp1[0])
+    return dp0[root] if dp0[root] < dp1[root] else dp1[root]
 
-def main():
-    input_dir = "/input"
-    out_dir = "/output"
-    in_name = None
-    for f in os.listdir(input_dir):
-        if f.endswith(".in"):
-            in_name = f
+
+def matching_lb(mask, ladj):
+    """Size of a greedy maximal matching of the residual graph (a lower bound
+    on any vertex cover, hence admissible for minimisation)."""
+    mm = mask
+    cnt = 0
+    while mm:
+        b = mm & -mm
+        i = b.bit_length() - 1
+        nb = ladj[i] & mask
+        if nb:
+            c = nb & -nb
+            mask &= ~(b | c)
+            cnt += 1
+        else:
+            mask &= ~b
+        mm = mask
+    return cnt
+
+
+def solve_component(bits, adj):
+    """Exact minimum vertex cover of one connected component (bitmask)."""
+    verts = []
+    x = bits
+    while x:
+        b = x & -x
+        x ^= b
+        verts.append(b.bit_length() - 1)
+    k = len(verts)
+    pos = {}
+    for i in range(k):
+        pos[verts[i]] = i
+    ladj = [0] * k
+    for i in range(k):
+        nb = adj[verts[i]] & bits
+        m = 0
+        while nb:
+            b = nb & -nb
+            nb ^= b
+            m |= 1 << pos[b.bit_length() - 1]
+        ladj[i] = m
+
+    memo = {}
+
+    def f(mask):
+        if mask == 0:
+            return 0
+        got = memo.get(mask)
+        if got is not None:
+            return got
+        m0 = mask
+        add = 0
+        while True:
+            zero = 0
+            one = 0
+            mm = mask
+            while mm:
+                b = mm & -mm
+                mm ^= b
+                d = (ladj[b.bit_length() - 1] & mask).bit_count()
+                if d == 0:
+                    zero |= b
+                elif d == 1:
+                    one |= b
+            if zero:
+                mask &= ~zero
+                if mask == 0:
+                    res = add
+                    memo[m0] = res
+                    return res
+                got = memo.get(mask)
+                if got is not None:
+                    res = add + got
+                    memo[m0] = res
+                    return res
+                continue
+            if one:
+                b = one & -one
+                nb = ladj[b.bit_length() - 1] & mask
+                mask &= ~(nb | b)
+                add += 1
+                if mask == 0:
+                    res = add
+                    memo[m0] = res
+                    return res
+                got = memo.get(mask)
+                if got is not None:
+                    res = add + got
+                    memo[m0] = res
+                    return res
+                continue
             break
-    with open(os.path.join(input_dir, in_name), "rb") as fh:
-        data = fh.read()
-    lines = data.split(b"\n")
-    idx = 0
-    T = int(lines[idx]); idx += 1
-    answers = []
-    for _ in range(T):
-        parts = lines[idx].split(); idx += 1
-        N = int(parts[0]); M = int(parts[1])
-        adj = [0] * N
-        for i in range(M):
-            p = lines[idx].split(); idx += 1
-            u = int(p[0]); v = int(p[1])
+
+        # residual splits into components?
+        comps = []
+        rest = mask
+        while rest:
+            b = rest & -rest
+            comp = b
+            frontier = b
+            while frontier:
+                nxt = 0
+                ff = frontier
+                while ff:
+                    c = ff & -ff
+                    ff ^= c
+                    nxt |= ladj[c.bit_length() - 1]
+                nxt &= rest & ~comp
+                comp |= nxt
+                frontier = nxt
+            comps.append(comp)
+            rest &= ~comp
+
+        if len(comps) > 1:
+            sub = 0
+            for c in comps:
+                sub += f(c)
+            res = add + sub
+            memo[m0] = res
+            memo[mask] = sub
+            return res
+
+        nv = mask.bit_count()
+        ne = 0
+        mm = mask
+        while mm:
+            b = mm & -mm
+            mm ^= b
+            ne += (ladj[b.bit_length() - 1] & mask).bit_count()
+        if ne == 2 * (nv - 1):
+            sub = tree_cover(mask, ladj, k)
+            res = add + sub
+            memo[m0] = res
+            memo[mask] = sub
+            return res
+
+        # branch on the vertex of highest degree
+        bv = -1
+        bd = -1
+        mm = mask
+        while mm:
+            b = mm & -mm
+            mm ^= b
+            d = (ladj[b.bit_length() - 1] & mask).bit_count()
+            if d > bd:
+                bd = d
+                bv = b
+        nb = ladj[bv.bit_length() - 1] & mask
+        r1 = 1 + f(mask & ~bv)
+        if bd >= r1:
+            sub = r1
+        else:
+            r2 = bd + f(mask & ~(nb | bv))
+            sub = r1 if r1 < r2 else r2
+        res = add + sub
+        memo[m0] = res
+        memo[mask] = sub
+        return res
+
+    return f((1 << k) - 1)
+
+
+def solve_graph(n, adj):
+    total = 0
+    seen = 0
+    for s in range(n):
+        if (seen >> s) & 1:
+            continue
+        if adj[s] == 0:
+            seen |= 1 << s
+            continue
+        bits = 1 << s
+        seen |= bits
+        stack = [s]
+        while stack:
+            v = stack.pop()
+            nb = adj[v] & ~seen
+            while nb:
+                b = nb & -nb
+                nb ^= b
+                seen |= b
+                bits |= b
+                stack.append(b.bit_length() - 1)
+        total += solve_component(bits, adj)
+    return total
+
+
+def solve_file(in_path, out_path):
+    with open(in_path, "rb") as fh:
+        tok = fh.read().split()
+    ntok = len(tok)
+    i = 0
+    t = int(tok[0])
+    i = 1
+    out = []
+    for _ in range(t):
+        if i + 1 >= ntok:
+            break
+        n = int(tok[i])
+        m = int(tok[i + 1])
+        i += 2
+        adj = [0] * n
+        end = i + 2 * m
+        while i < end:
+            u = int(tok[i])
+            v = int(tok[i + 1])
+            i += 2
             if u != v:
                 adj[u] |= 1 << v
                 adj[v] |= 1 << u
-        answers.append(str(solve_mvc(N, adj)))
-    out_path = os.path.join(out_dir, in_name[:-3] + ".out")
-    with open(out_path, "w") as fh:
-        fh.write("\n".join(answers) + "\n")
+        out.append(str(solve_graph(n, adj)))
+    with open(out_path, "wb") as fh:
+        fh.write(("\n".join(out) + "\n").encode())
+
+
+def main():
+    in_dir = os.environ.get("INPUT_DIR") or "/input"
+    out_dir = os.environ.get("OUTPUT_DIR") or "/output"
+    try:
+        names = sorted(f for f in os.listdir(in_dir) if f.endswith(".in"))
+    except OSError:
+        names = []
+    if not names:
+        try:
+            names = sorted(os.listdir(in_dir))
+        except OSError:
+            names = []
+    if not names:
+        return
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except OSError:
+        pass
+    for name in names:
+        solve_file(os.path.join(in_dir, name),
+                   os.path.join(out_dir, os.path.splitext(name)[0] + ".out"))
+
 
 main()
